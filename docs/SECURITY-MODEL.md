@@ -62,14 +62,60 @@ fetched outbound from RPC and Horizon.
 
 ## Origin checks
 
-Every workspace API request must arrive with `Sec-Fetch-Site: same-origin`; a browser that does
-not send `Sec-Fetch-Site` must instead present an `Origin` header equal to the configured
-`CONCORD_PUBLIC_URL`. Anything else is answered 403 (`services/api/src/api.ts`, `sameOrigin`).
-Together with `SameSite=Strict` this gives two independent CSRF layers.
+Every state-changing API request (`POST`, `PUT`, `PATCH`, `DELETE`) must arrive with
+`Sec-Fetch-Site: same-origin`; a client that does not send `Sec-Fetch-Site` must instead present
+an `Origin` header equal to the configured `CONCORD_PUBLIC_URL`. Anything else is answered 403
+(`services/api/src/api.ts`, `sameOrigin`). Together with `SameSite=Strict` this gives two
+independent CSRF layers.
 
 Response hardening on every page (`services/api/src/main.ts`): CSP with `default-src 'self'`,
 `object-src 'none'`, `frame-ancestors 'none'`; `Strict-Transport-Security` for a year on https;
 `Referrer-Policy: same-origin`.
+
+## CSRF and cookie threat model
+
+Five controls work together so no single browser quirk or client shortcut is relied on alone:
+
+1. **Same-origin gate (`services/api/src/api.ts`).** Every non-`GET`/`HEAD`/`OPTIONS` request
+   under `/api/*` must present `Sec-Fetch-Site: same-origin`, or (when `Sec-Fetch-Site` is
+   absent) `Origin: <CONCORD_PUBLIC_URL>`.
+2. **`SameSite=Strict` + `HttpOnly` + `Secure` + `__Host-` session cookie (`services/api/src/auth-api.ts`).**
+   Browsers never attach the session cookie to cross-site navigations or form submissions,
+   scripts cannot read it, and on HTTPS the `__Host-` prefix pins it to the exact host with
+   `Path=/` and no `Domain` attribute.
+3. **`SameSite=Lax` + HMAC-signed OAuth state cookie (`services/api/src/auth-api.ts`).**
+   `__Host-concord_oauth` (10-minute `Max-Age`, `HttpOnly`, `Secure` on HTTPS) uses `SameSite=Lax`
+   only so it survives the top-level redirect back from Google. Its sealed payload binds `state`,
+   `nonce`, PKCE `verifier`, and optional `invite`/`code`/`link` to the browser that started the
+   flow, and the cookie is deleted immediately on callback.
+4. **Strict `application/json` media-type check (`jsonBody` in `services/api/src/auth-api.ts`).**
+   Every JSON handler checks that the media type before any `;` parameter is exactly
+   `application/json` (rejecting `text/plain`, `application/x-www-form-urlencoded`, and
+   prefix-lookalikes with `400`), preventing HTML `<form>` submissions from being parsed as JSON.
+5. **Workspace-context header (`x-concord-org`) and session rotation (`services/api/src/api.ts`, `services/api/src/auth-api.ts`).**
+   Browser mutations (`Sec-Fetch-Site` present) must send `x-concord-org` matching the session's
+   active workspace; any read or write carrying a stale `x-concord-org` is refused with `409`
+   before touching workspace data. Re-authenticating revokes the previous session cookie.
+
+### Attacks considered, controls, and tests
+
+| Attack | Controls | Verified by test |
+|---|---|---|
+| **Cross-site form POST or cross-site `fetch`** (attacker page submits a form or fetch to `/api/*`) | `SameSite=Strict` omits the session cookie; same-origin check rejects missing/foreign `Sec-Fetch-Site` or `Origin` with `403`; `jsonBody` rejects non-`application/json` content types (`text/plain`, form-encoded) with `400`. | `services/api/test/tenancy.test.ts` — `"refuses state-changing requests that do not come from its own pages"`; `services/api/test/json-body-media-type.test.ts` — `"rejects %s rather than accepting a JSON prefix"` |
+| **Sibling subdomain cookie tossing / fixation** (compromised `other.example.com` tries to set a domain cookie for `concord.example.com`) | On HTTPS, session and OAuth cookies use the `__Host-` prefix (`__Host-concord_session`, `__Host-concord_oauth`) with `Secure`, `Path=/`, and no `Domain`, so browsers refuse cookies set from sibling subdomains; sign-out deletes with matching attributes. | `services/api/test/tenancy.test.ts` — `"sets a session cookie script cannot read, and a stricter one over https"` and `"uses __Host- prefix on https cookies, deletes with matching attributes on sign-out, and omits Secure/prefix on http"` |
+| **Login CSRF & OAuth callback hijack** (attacker forces a victim's browser to hit `/api/auth/signin` or `/api/auth/google/callback` with the attacker's credentials or code) | `/api/auth/signin` requires the same-origin gate and `application/json`; `/api/auth/google/callback` requires the HMAC-signed `__Host-concord_oauth` cookie with matching `state`, `nonce`, and PKCE `code_verifier`, and re-authentication revokes the prior session token. | `services/api/test/tenancy.test.ts` — `"rejects a forged state, a stale token and an unverified address"`; `services/api/test/session-rotation.test.ts` — `"revokes the previous cookie on signing in again"` |
+| **Stale tab acting on the wrong workspace** (user switches workspaces in tab B, then clicks or fetches in tab A still showing workspace 1) | Browser mutations without `x-concord-org` are rejected with `409`; any request whose `x-concord-org` differs from `session.org.id` is rejected with `409` with no side effects. | `services/api/test/browser-org-header.test.ts` — `"rejects state changes lacking x-concord-org for browser requests"`; `services/api/test/tenancy.test.ts` — `"refuses a stale x-concord-org header on reads and writes with 409 without side effects"` |
+
+### Out of scope for CSRF and cookie controls
+
+- **Cross-site scripting (XSS):** JavaScript running in Concord's own origin automatically sends
+  `Sec-Fetch-Site: same-origin`, `application/json`, and `x-concord-org`, and can invoke every
+  API route even though `HttpOnly` hides the raw session cookie. XSS is prevented separately by
+  React escaping, avoiding raw HTML injection, and the response CSP (`default-src 'self'`,
+  `object-src 'none'`, `frame-ancestors 'none'`).
+- **Malicious browser extensions:** Extensions with host permissions for Concord's origin can
+  read and forge same-origin requests, headers, and DOM state; no HTTP cookie or CSRF mechanism
+  can defend against code trusted by the user's browser.
 
 ## Rate limits
 
