@@ -201,6 +201,37 @@ describe("useLoad", () => {
       rerender({ id: "B" });
       expect(result.current.reload).toBe(first);
     });
+
+    it("keeps previous data during reload and failing reload, clears error on next success, and preserves reload identity", async () => {
+      const { load, requests } = loader();
+      const { result } = mount(load);
+      const reloadRef = result.current.reload;
+
+      // 1. Initial load: loading true, no data, no error
+      expect(result.current).toMatchObject({ loading: true, data: undefined, error: undefined });
+
+      // 2. First success: loading false, data set
+      await settle(() => requests[0]!.resolve("first"));
+      expect(result.current).toMatchObject({ loading: false, data: "first", error: undefined });
+      expect(result.current.reload).toBe(reloadRef);
+
+      // 3. Reload in flight: loading true, previous data retained
+      act(() => result.current.reload());
+      expect(result.current).toMatchObject({ loading: true, data: "first", error: undefined });
+      expect(result.current.reload).toBe(reloadRef);
+
+      // 4. Failing reload: loading false, error set, previous data still retained
+      await settle(() => requests[1]!.reject(new Error("temporary outage")));
+      expect(result.current).toMatchObject({ loading: false, data: "first", error: "temporary outage" });
+      expect(result.current.reload).toBe(reloadRef);
+
+      // 5. Next reload succeeds: loading false, error cleared, new data shown
+      act(() => result.current.reload());
+      expect(result.current).toMatchObject({ loading: true, data: "first", error: "temporary outage" });
+      await settle(() => requests[2]!.resolve("second"));
+      expect(result.current).toMatchObject({ loading: false, data: "second", error: undefined });
+      expect(result.current.reload).toBe(reloadRef);
+    });
   });
 
   describe("when the component unmounts before the request settles", () => {
